@@ -2,21 +2,23 @@
 #include "TCPClient.h"
 
 #include "TCPDummyClass.h"
+#include "../RemoteControl/RemoteReplyLimits.h"
 
 #include <cstdint>
 #include <cstring>
 #include <limits>
 #include <map>
 #include <memory>
+#include <new>
 #include <string>
 #include <vector>
 
 namespace {
 
 constexpr std::size_t kRequestHeaderSize = 15;
-constexpr std::size_t kReplyHeaderSize = 5;
+constexpr std::size_t kReplyHeaderSize = RemoteReplyLimits::HeaderBytes;
 constexpr std::size_t kDoubleSize = sizeof(double);
-constexpr std::size_t kMaximumReplySize = 1024 * 1024;
+constexpr unsigned long kLargeTransferTimeoutMs = 120000;
 
 struct PortState
 {
@@ -94,16 +96,24 @@ bool receiveReply(PortState& state)
 
     uint32_t elements = 0;
     std::memcpy(&elements, header + 1, sizeof(elements));
-    if (elements > (kMaximumReplySize - kReplyHeaderSize) / kDoubleSize)
+    const bool text = header[0] != 0;
+    const std::size_t limit = text ? RemoteReplyLimits::LegacyReplyBytes
+                                   : RemoteReplyLimits::LargeVectorReplyBytes;
+    if (elements > (limit - kReplyHeaderSize) / kDoubleSize)
         return false;
 
-    state.receivedString = header[0] != 0;
+    state.receivedString = text;
     state.receivedElements = elements;
-    state.receivedData.assign(static_cast<std::size_t>(elements) * kDoubleSize, 0);
-    return state.receivedData.empty()
-            || client->receive(state.receivedData.data(),
-                               static_cast<uint32_t>(state.receivedData.size()))
-                    == state.receivedData.size();
+    const auto bytes = static_cast<uint32_t>(elements * kDoubleSize);
+    try {
+        state.receivedData.resize(bytes);
+    } catch (const std::bad_alloc&) {
+        return false;
+    }
+
+    if (bytes > RemoteReplyLimits::LegacyReplyBytes - kReplyHeaderSize)
+        return client->receive(state.receivedData.data(), bytes, kLargeTransferTimeoutMs) == bytes;
+    return bytes == 0 || client->receive(state.receivedData.data(), bytes) == bytes;
 }
 
 } // namespace
@@ -122,7 +132,10 @@ EXPORT char* ReadReceivedDoubleData(double* data, char* port)
         return nullptr;
     if (!state->receivedData.empty())
         std::memcpy(data, state->receivedData.data(), state->receivedData.size());
-    state->receivedData.clear();
+    if (state->receivedData.size() > RemoteReplyLimits::LegacyReplyBytes)
+        std::vector<char>().swap(state->receivedData);
+    else
+        state->receivedData.clear();
     state->receivedElements = 0;
     return nullptr;
 }
@@ -144,7 +157,10 @@ EXPORT int ReceiveDoubleData(char* id, char* command, char* port)
     state->receivedData.clear();
     state->receivedElements = 0;
     state->receivedString = false;
-    const std::vector<uint8_t> frame = createFrame(command, id, nullptr, 0);
+    const bool get = command && std::strncmp(command, "get", 3) == 0;
+    const std::vector<uint8_t> frame = createFrame(
+        command, id, get ? RemoteReplyLimits::LargeVectorRequest : nullptr,
+        get ? sizeof(RemoteReplyLimits::LargeVectorRequest) - 1 : 0);
     if (!sendFrame(*state, frame) || !receiveReply(*state)) {
         states.erase(port);
         return 0;

@@ -110,6 +110,24 @@ void sendNumericReply(SOCKET socket, double value)
     sendAll(socket, reinterpret_cast<const char*>(&value), sizeof(value));
 }
 
+constexpr uint32_t largeReplyElements = 512 * 1024;
+const std::string largeGetMarker = "large-vector-v1";
+const std::vector<char> largeGetPayload(largeGetMarker.begin(), largeGetMarker.end());
+
+void sendLargeReply(SOCKET socket)
+{
+    const char type = 0;
+    sendAll(socket, &type, sizeof(type));
+    sendAll(socket, reinterpret_cast<const char*>(&largeReplyElements), sizeof(largeReplyElements));
+
+    // Keep progressing, but take longer than the original absolute two-second deadline.
+    const std::vector<double> chunk(largeReplyElements / 4, 12.5);
+    for (int i = 0; i < 4; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(600));
+        sendAll(socket, reinterpret_cast<const char*>(chunk.data()), chunk.size() * sizeof(double));
+    }
+}
+
 void sendStringReply(SOCKET socket, const std::string& value)
 {
     const char type = 1;
@@ -169,7 +187,7 @@ private:
             const SOCKET client = accept(listener_, nullptr, nullptr);
             require(client != INVALID_SOCKET, "server accept failed");
 
-            verifyFrame(receiveFrame(client), "get", "numeric", {});
+            verifyFrame(receiveFrame(client), "get", "numeric", largeGetPayload);
             sendNumericReply(client, 42.5);
 
             const double setValue = -7.25;
@@ -180,8 +198,13 @@ private:
             const std::vector<char> textPayload{'m', 'a', 'n', 'u', 'a', 'l', '\0'};
             verifyFrame(receiveFrame(client), "set", "mode", textPayload);
 
-            verifyFrame(receiveFrame(client), "get", "mode", {});
+            verifyFrame(receiveFrame(client), "get", "mode", largeGetPayload);
             sendStringReply(client, "manual");
+
+            verifyFrame(receiveFrame(client), "get", "large", largeGetPayload);
+            sendLargeReply(client);
+            verifyFrame(receiveFrame(client), "get", "numeric", largeGetPayload);
+            sendNumericReply(client, 21.0);
 
             closesocket(client);
         } catch (...) {
@@ -254,7 +277,7 @@ private:
         try {
             const SOCKET client = accept(listener_, nullptr, nullptr);
             require(client != INVALID_SOCKET, "silent server accept failed");
-            verifyFrame(receiveFrame(client), "get", "silent", {});
+            verifyFrame(receiveFrame(client), "get", "silent", largeGetPayload);
 
             if (closeAfterRequest_) {
                 closesocket(client);
@@ -329,6 +352,19 @@ int main()
         require(std::string(text) == "manual", "string reply value mismatch");
         require(std::string(ReadReceivedStringData(&port[0])) == "manual",
                 "direct string reader value mismatch");
+
+        char largeId[] = "large";
+        require(ReceiveDoubleData(largeId, getCommand, &port[0]) == largeReplyElements,
+                "large numeric reply was not received completely");
+        std::vector<double> largeResult(largeReplyElements);
+        require(ReadReceivedDoubleData(largeResult.data(), &port[0]) == nullptr,
+                "large numeric reply must not return text");
+        for (const double value : largeResult)
+            require(value == 12.5, "large numeric reply payload mismatch");
+        require(ReceiveDoubleData(numericId, getCommand, &port[0]) == 1,
+                "connection failed after reading large reply");
+        ReadReceivedDoubleData(&numericResult, &port[0]);
+        require(numericResult == 21.0, "follow-up reply value mismatch");
 
         require(Disconnect(&port[0]) == 0, "Disconnect return changed");
         require(IsConnected(&port[0]) == 0, "disconnected port must be reported disconnected");

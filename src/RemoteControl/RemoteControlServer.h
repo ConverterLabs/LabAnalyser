@@ -52,8 +52,13 @@ signals:
 public slots:
 
 private:
+    void PumpLargeReply();
+    void ClearLargeReply();
+
     QTcpServer tcpServer;
     RemoteControlConnectionState ConnectionState;
+    QByteArray largeReply;
+    qsizetype largeReplyOffset = 0;
     int bytesToWrite;
     int bytesWritten;
     int bytesReceived;

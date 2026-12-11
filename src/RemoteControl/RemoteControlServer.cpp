@@ -22,9 +22,14 @@
 #include "RemoteControlServer.h"
 #include "RemoteControlProtocol.h"
 
+#include <algorithm>
 #include <cstring>
+#include <new>
+#include <utility>
 
 namespace {
+constexpr qint64 LargeReplyQueueBytes = 256 * 1024;
+
 bool matchesWildcard(const QString& value, const QString& pattern)
 {
     qsizetype valueIndex = 0;
@@ -95,27 +100,69 @@ void RemoteControlServer::acceptConnection()
     // if(ConnectionState.GetCurrentSocket())
     //     ConnectionState.GetCurrentSocket()->close();
     QTcpSocket* socket = tcpServer.nextPendingConnection();
+    if (!largeReply.isEmpty()) {
+        QTcpSocket* previous = ConnectionState.GetCurrentSocket();
+        ClearLargeReply();
+        if (previous)
+            previous->abort();
+    }
     ConnectionState.SetCurrentSocket(socket);
 
     connect(socket, SIGNAL(readyRead()),
             this, SLOT(HeaderReceived()));
     connect(socket, &QAbstractSocket::errorOccurred,
             this, &RemoteControlServer::displayError);
+    connect(socket, &QAbstractSocket::bytesWritten, this, [this, socket] {
+        if (ConnectionState.GetCurrentSocket() == socket && !largeReply.isEmpty())
+            PumpLargeReply();
+    });
     connect(socket, &QAbstractSocket::disconnected, this, [this, socket]() {
-        ConnectionState.ResetIfCurrent(socket);
+        if (ConnectionState.ResetIfCurrent(socket))
+            ClearLargeReply();
         socket->deleteLater();
     });
+}
+
+void RemoteControlServer::ClearLargeReply()
+{
+    largeReply = QByteArray();
+    largeReplyOffset = 0;
+}
+
+void RemoteControlServer::PumpLargeReply()
+{
+    auto* socket = ConnectionState.GetCurrentSocket();
+    if (!socket)
+        return;
+
+    // Keep only a small portion of the snapshot in Qt's socket write queue.
+    const qint64 available = LargeReplyQueueBytes - socket->bytesToWrite();
+    if (available <= 0)
+        return;
+    const qint64 length = std::min<qint64>(available, largeReply.size() - largeReplyOffset);
+    const qint64 written = socket->write(largeReply.constData() + largeReplyOffset, length);
+    if (written <= 0) {
+        socket->abort();
+        return;
+    }
+    largeReplyOffset += written;
+    if (largeReplyOffset == largeReply.size()) {
+        ClearLargeReply();
+        socket->setReadBufferSize(0);
+        // Pipelined requests may already be buffered and not emit readyRead again.
+        HeaderReceived();
+    }
 }
 
 void RemoteControlServer::HeaderReceived()
 {
     QTcpSocket* socket = ConnectionState.GetCurrentSocket();
-    if (!socket)
+    if (!socket || !largeReply.isEmpty())
         return;
 
-    while (socket->bytesAvailable())
     {
-        ConnectionState.GetFrameSplitter().Append(socket->readAll());
+        if (socket->bytesAvailable())
+            ConnectionState.GetFrameSplitter().Append(socket->readAll());
         QByteArray Data;
         while (true)
         {
@@ -183,6 +230,7 @@ void RemoteControlServer::HeaderReceived()
             {
                 QByteArray DataOut = RemoteControlProtocol::EncodeEmptyReply();
                 bool replyEncodable = true;
+                const bool allowLarge = decoded.Payload == RemoteReplyLimits::LargeVectorRequest;
 
                 if (this->DataContainer)
                 {
@@ -211,15 +259,20 @@ void RemoteControlServer::HeaderReceived()
                                 auto DP = pointerPair.second;
                                 const quint64 timeElements = TP->empty() ? 1 : TP->size();
                                 const quint64 dataElements = DP->empty() ? 1 : DP->size();
-                                if (!RemoteControlProtocol::CanEncodeVectorReplyElements(timeElements, dataElements))
+                                if (!RemoteControlProtocol::CanEncodeVectorReplyElements(timeElements, dataElements, allowLarge))
                                 {
                                     replyEncodable = false;
                                 }
                                 else
                                 {
-                                    std::vector<double> Time = TP->empty() ? std::vector<double>{0.0} : *TP;
-                                    std::vector<double> MeasuredDataOut = DP->empty() ? std::vector<double>{0.0} : *DP;
-                                    replyEncodable = RemoteControlProtocol::TryEncodeVectorReply(Time, MeasuredDataOut, &DataOut);
+                                    static const std::vector<double> emptyReplacement{0.0};
+                                    try {
+                                        replyEncodable = RemoteControlProtocol::TryEncodeVectorReply(
+                                            TP->empty() ? emptyReplacement : *TP,
+                                            DP->empty() ? emptyReplacement : *DP, &DataOut, allowLarge);
+                                    } catch (const std::bad_alloc&) {
+                                        replyEncodable = false;
+                                    }
                                 }
                             }
                             else
@@ -266,6 +319,12 @@ void RemoteControlServer::HeaderReceived()
                 if (!replyEncodable)
                 {
                     currentSocket->abort();
+                    return;
+                }
+                if (quint64(DataOut.size()) > RemoteControlProtocol::MaxEncodedReplySize) {
+                    largeReply = std::move(DataOut);
+                    currentSocket->setReadBufferSize(RemoteControlFrameSplitter::MaxFrameSize);
+                    PumpLargeReply();
                     return;
                 }
                 currentSocket->write(DataOut);

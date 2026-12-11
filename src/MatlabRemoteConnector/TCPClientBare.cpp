@@ -3,6 +3,7 @@
 
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <algorithm>
 
 #include <cstdint>
 #include <limits>
@@ -99,15 +100,17 @@ public:
         return sent;
     }
 
-    std::size_t receive(char* destination, uint32_t size)
+    std::size_t receive(char* destination, uint32_t size,
+                        unsigned long transferTimeoutMs = kIoTimeoutMilliseconds)
     {
         if ((!destination && size != 0) || socket_ == INVALID_SOCKET)
             return 0;
 
         std::size_t received = 0;
-        const ULONGLONG deadline = GetTickCount64() + kIoTimeoutMilliseconds;
+        const ULONGLONG deadline = GetTickCount64() + transferTimeoutMs;
         while (received < size) {
-            if (!waitUntilReady(false, deadline))
+            const auto nextDeadline = std::min(deadline, GetTickCount64() + kIoTimeoutMilliseconds);
+            if (!waitUntilReady(false, nextDeadline))
                 return 0;
             const int result = recv(socket_, destination + received,
                                     static_cast<int>(size - received), 0);

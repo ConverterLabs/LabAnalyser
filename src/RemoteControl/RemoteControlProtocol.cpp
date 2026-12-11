@@ -29,7 +29,7 @@ QByteArray encodeDouble(double value)
     return QByteArray(reinterpret_cast<const char*>(&value), sizeof(value));
 }
 
-constexpr quint64 kReplyHeaderSize = 1 + sizeof(uint32_t);
+constexpr quint64 kReplyHeaderSize = RemoteReplyLimits::HeaderBytes;
 constexpr quint64 kDoubleSize = sizeof(double);
 }
 
@@ -112,11 +112,13 @@ bool RemoteControlProtocol::CanEncodePaddedReplyElements(quint64 elements)
             && elements <= (MaxEncodedReplySize - kReplyHeaderSize) / kDoubleSize;
 }
 
-bool RemoteControlProtocol::CanEncodeVectorReplyElements(quint64 timeElements, quint64 dataElements)
+bool RemoteControlProtocol::CanEncodeVectorReplyElements(quint64 timeElements, quint64 dataElements,
+                                                        bool allowLarge)
 {
     if (timeElements > std::numeric_limits<quint64>::max() - dataElements)
         return false;
-    return CanEncodePaddedReplyElements(timeElements + dataElements);
+    const quint64 limit = allowLarge ? RemoteReplyLimits::LargeVectorReplyBytes : MaxEncodedReplySize;
+    return timeElements + dataElements <= (limit - kReplyHeaderSize) / kDoubleSize;
 }
 
 bool RemoteControlProtocol::TryEncodeStringReply(const QString& value, QByteArray* reply)
@@ -142,13 +144,15 @@ bool RemoteControlProtocol::TryEncodeStringReply(const QString& value, QByteArra
 
 bool RemoteControlProtocol::TryEncodeVectorReply(const std::vector<double>& time,
                                                   const std::vector<double>& data,
-                                                  QByteArray* reply)
+                                                  QByteArray* reply, bool allowLarge)
 {
-    if (!reply || !CanEncodeVectorReplyElements(time.size(), data.size()))
+    if (!reply || !CanEncodeVectorReplyElements(time.size(), data.size(), allowLarge))
         return false;
 
     const quint64 elements = time.size() + data.size();
-    QByteArray encoded(1, '\0');
+    QByteArray encoded;
+    encoded.reserve(kReplyHeaderSize + elements * kDoubleSize);
+    encoded.append('\0');
     encoded.append(encodeUInt32(uint32_t(elements)));
     if (!time.empty())
         encoded.append(reinterpret_cast<const char*>(time.data()), int(kDoubleSize * time.size()));

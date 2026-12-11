@@ -67,8 +67,10 @@ bufferData = LabAnalyser.Get("*Buffer*");
 ```
 
 `Get` ruft intern `ExReceive` auf. Dieses sendet ein `get`-Telegramm mit der
-angegebenen LabAnalyser-ID und wartet synchron bis zu zwei Sekunden auf eine
-vollständige Antwort.
+angegebenen LabAnalyser-ID. Der Connector wartet bis zu zwei Sekunden auf den
+Antwortheader. Kleine Antworten haben anschließend eine Frist von zwei
+Sekunden. Große Messvektoren dürfen bis zu 120 Sekunden übertragen werden,
+solange der Empfang nicht länger als zwei Sekunden stillsteht.
 
 Die Rückgabe wird abhängig von der Serverantwort interpretiert:
 
@@ -157,7 +159,10 @@ Dabei gilt:
 totalSize = 15 + idLength + payloadLength
 ```
 
-Ein `get` hat keine Nutzdaten. Ein numerisches `set` enthält einen nativen
+Ein `get` des aktuellen Connectors enthält die ASCII-Kennung `large-vector-v1`
+als Nutzdaten. Sie erlaubt große numerische Vektorantworten, ohne das
+Antwortformat zu ändern. Ältere Clients senden ein leeres Payload und behalten
+das bisherige Limit; ältere Server ignorieren die Kennung. Ein numerisches `set` enthält einen nativen
 IEEE-754-`double` mit acht Byte. Ein Text-`set` enthält die C-Zeichenkette
 einschließlich abschließendem NUL.
 
@@ -233,8 +238,8 @@ unter `./+LabAnalyser`, ohne zusätzlichen Zwischenordner.
   CMake gebaut und in das Windows-Release installiert.
 - Port 4080 ist in MATLAB nur ein Standardwert. LabAnalyser kann auf einen
   höheren Port ausweichen.
-- Lesen und Schreiben sind synchron und besitzen eine absolute Frist von zwei
-  Sekunden. Bei Verbindungsabbruch, ausbleibender oder unvollständiger Antwort
+- Lesen und Schreiben sind synchron; für große numerische Antworten gilt die
+  oben beschriebene längere Empfangsfrist. Bei Verbindungsabbruch, ausbleibender oder unvollständiger Antwort
   liefert der Leseaufruf keine Elemente und verwirft die betroffene Verbindung.
   Vor einem weiteren Zugriff muss `LabAnalyser.Connect(...)` aufgerufen werden.
 - `Set` bestätigt weder Erfolg noch eine unbekannte ID. Eine Kontrolle ist nur
@@ -248,8 +253,11 @@ unter `./+LabAnalyser`, ohne zusätzlichen Zwischenordner.
   Antwort eintrifft.
 - LabAnalyser verarbeitet bei mehreren gleichzeitig verbundenen Clients nur
   den zuletzt akzeptierten Socket als aktuelle Verbindung.
-- Antworten sind serverseitig auf insgesamt 1 MiB begrenzt. Wird diese Grenze
-  überschritten, bricht LabAnalyser die aktuelle Verbindung ab.
+- Mit aktuellem Server und Connector sind numerische Vektorantworten bis 1 GiB
+  möglich (bis zu 67.108.863 Zeit-/Messwertpaare). Anfragen, Textantworten und
+  Antworten für alte Clients bleiben auf 1 MiB begrenzt. Wird das jeweilige
+  Limit überschritten, bricht LabAnalyser die aktuelle Verbindung ab.
+  Beide Seiten benötigen genügend freien Arbeitsspeicher für die Daten.
 - Wildcard-Treffer werden intern als `|`-getrennte ID-Liste übertragen. IDs
   mit einem literalen `|` sind deshalb für den Mehrfachabruf nicht eindeutig.
 

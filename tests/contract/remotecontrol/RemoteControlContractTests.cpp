@@ -191,6 +191,7 @@ private slots:
     void TCP_029_optionalTrailingNulHelper();
     void TCP_030_replyEncoderSizeLimits();
     void TCP_031_oversizedGetReplyAbortsAndFreshConnectionRecovers();
+    void TCP_033_largeVectorReplyKeepsConnectionAndReplyOrder();
     void TCP_032_wildcardIdEnumeration();
     void TCP_DM_001_tcpSetMutatesContainerThroughMessenger();
     void frameSplitterPreservesPartialRemainder();
@@ -824,6 +825,11 @@ void RemoteControlContractTests::TCP_030_replyEncoderSizeLimits() {
     QVERIFY(RemoteControlProtocol::CanEncodeVectorReplyElements(maxElements - 1, 1));
     QVERIFY(!RemoteControlProtocol::CanEncodePaddedReplyElements(maxElements + 1));
     QVERIFY(!RemoteControlProtocol::CanEncodeVectorReplyElements(std::numeric_limits<quint64>::max(), 1));
+    const quint64 maxLargeElements = (RemoteReplyLimits::LargeVectorReplyBytes - 5) / sizeof(double);
+    QVERIFY(!RemoteControlProtocol::CanEncodeVectorReplyElements(maxElements, 1));
+    QVERIFY(RemoteControlProtocol::CanEncodeVectorReplyElements(maxLargeElements - 1, 1, true));
+    QVERIFY(!RemoteControlProtocol::CanEncodeVectorReplyElements(maxLargeElements, 1, true));
+    QVERIFY(!RemoteControlProtocol::CanEncodeVectorReplyElements(std::numeric_limits<quint64>::max(), 1, true));
 
     QByteArray encoded;
     const QString maxString(int(maxElements - 1), QLatin1Char('A'));
@@ -856,6 +862,31 @@ void RemoteControlContractTests::TCP_031_oversizedGetReplyAbortsAndFreshConnecti
     QCOMPARE(readReply(fresh, 13), numericReply(9.0));
     QCOMPARE(messages.count(), 0);
     QVERIFY(finalizeRemoteServer(server, {client, fresh}));
+    clear(data);
+}
+
+void RemoteControlContractTests::TCP_033_largeVectorReplyKeepsConnectionAndReplyOrder() {
+    std::map<QString, ToFormMapper*> data;
+    constexpr size_t samples = 256 * 1024;
+    const std::vector<double> time(samples, 0.125);
+    const std::vector<double> values(samples, -3.25);
+    data["large"] = vectors(time, values);
+    data["small"] = numeric(9.0);
+    RemoteControlServer server(&data);
+    QTcpSocket* client = connectClient(server, this);
+    client->write(frame("get", "large", "large-vector-v1") + frame("get", "small"));
+    QVERIFY(client->waitForBytesWritten(1000));
+
+    QByteArray expected(1, '\0');
+    expected.append(u32(2 * samples));
+    expected.append(reinterpret_cast<const char*>(time.data()), samples * sizeof(double));
+    expected.append(reinterpret_cast<const char*>(values.data()), samples * sizeof(double));
+    expected.append(numericReply(9.0));
+    const auto reply = readReply(client, expected.size());
+    QCOMPARE(reply.size(), expected.size());
+    QVERIFY(reply == expected);
+    QCOMPARE(client->state(), QAbstractSocket::ConnectedState);
+    QVERIFY(finalizeRemoteServer(server, {client}));
     clear(data);
 }
 
